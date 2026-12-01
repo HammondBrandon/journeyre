@@ -113,7 +113,7 @@ export default function SearchFilters() {
           name="q"
           type="text"
           defaultValue={current.q}
-          placeholder="City, ZIP, or address…"
+          placeholder="City, ZIP, address, or MLS#…"
           className="flex-1 px-4 py-3 border border-border-light bg-white font-lora text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:border-primary transition-colors min-w-0"
         />
         <button

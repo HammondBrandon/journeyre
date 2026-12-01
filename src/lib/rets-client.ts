@@ -20,6 +20,7 @@ import {
   SELECT_DETAIL,
   recordToListing,
 } from "./rets-types";
+import { parseKeyword } from "./search-keyword";
 
 // ─── Internal session shape ───────────────────────────────────────────────────
 
@@ -329,7 +330,11 @@ async function retsGet(
  * Confirmed SystemNames (from METADATA-TABLE):
  *   MlsStatus, ListPrice, BedroomsTotal, BathroomsFull, City, PostalCode
  */
-export function buildDmqlQuery(params: SearchParams): string {
+export function buildDmqlQuery(
+  params: SearchParams,
+  /** Pre-built keyword clause; defaults to the first candidate for params.keyword. */
+  keywordClause?: string
+): string {
   const conditions: string[] = [];
 
   // Status — MlsStatus uses SHORT LOOKUP CODES in DMQL2 queries (not decoded values).
@@ -372,15 +377,13 @@ export function buildDmqlQuery(params: SearchParams): string {
     conditions.push(`(BathroomsFull=${params.minBaths}+)`);
   }
 
-  // Keyword: 5-digit zip → PostalCode, otherwise → City
-  if (params.keyword) {
-    const kw = params.keyword.trim();
-    if (/^\d{5}$/.test(kw)) {
-      conditions.push(`(PostalCode=${kw})`);
-    } else {
-      conditions.push(`(City=${kw})`);
-    }
-  }
+  // Keyword: ZIP, MLS#, street address, or city/county/street text.
+  // See parseKeyword — it returns several candidate clauses; searchListings
+  // tries them in order. Called directly, we use the most specific one.
+  const kwClause =
+    keywordClause ??
+    (params.keyword ? parseKeyword(params.keyword).candidates[0] : undefined);
+  if (kwClause) conditions.push(kwClause);
 
   // County boundary — only applied when no keyword overrides it
   if (params.counties?.length && !params.keyword) {
@@ -396,6 +399,15 @@ export function buildDmqlQuery(params: SearchParams): string {
  * Key: `${standardNames}:${class}`, value: comma-joined column list.
  */
 const _columnCache: Map<string, string> = new Map();
+
+/**
+ * Classes (same key as _columnCache) that answered 20202 to our default
+ * Select — e.g. LAND has no BedroomsTotal. Once known, skip straight to a
+ * no-Select request instead of paying for a failed query every time.
+ */
+const _selectRejected = new Set<string>();
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** Build the URLSearchParams for a RETS Search request */
 function buildSearchQs(
@@ -430,6 +442,33 @@ function buildSearchQs(
 export async function searchListings(
   params: SearchParams
 ): Promise<SearchResult> {
+  // Free-text keyword: try each candidate interpretation (exact city/county →
+  // street name → looser match) and use the first one that finds anything.
+  if (params.keyword && !params.query) {
+    const { candidates } = parseKeyword(params.keyword);
+    let lastError: unknown;
+    let succeeded = false;
+    let last: SearchResult = { totalCount: 0, hasMore: false, listings: [] };
+    for (const clause of candidates) {
+      try {
+        last = await searchListings({
+          ...params,
+          keyword: undefined,
+          query: buildDmqlQuery(params, clause),
+        });
+        succeeded = true;
+        if (last.listings.length > 0) return last;
+      } catch (err) {
+        // A malformed candidate shouldn't sink the whole search.
+        lastError = err;
+        console.warn(`[RETS] Keyword candidate failed: ${clause}`, err);
+      }
+    }
+    // Only surface an error if every candidate failed, not just found nothing.
+    if (!succeeded && lastError) throw lastError;
+    return last;
+  }
+
   const session = await getSession();
 
   const propertyClass: PropertyClass = params.class ?? params.propertyType ?? "RESI";
@@ -441,7 +480,10 @@ export async function searchListings(
   // Resolve the Select: use explicit override, cached good columns, or default
   const cacheKey = `${standardNames}:${propertyClass}`;
   const cachedSelect = _columnCache.get(cacheKey);
-  const requestedSelect = params.select ?? cachedSelect ?? SELECT_SUMMARY;
+  const requestedSelect =
+    params.select ??
+    cachedSelect ??
+    (_selectRejected.has(cacheKey) ? undefined : SELECT_SUMMARY);
 
   const doSearch = async (select: string | undefined): Promise<{ xml: string; ok: boolean }> => {
     const qs = buildSearchQs(session, {
@@ -452,11 +494,19 @@ export async function searchListings(
       limit,
       offset,
     });
-    const res = await retsGet(`${session.searchUrl}?${qs}`, session);
-    if (!res.ok) {
-      throw new Error(`RETS search HTTP error: ${res.status}`);
+    // 20210 "too many queries": GAMLS rate-limits per session. Back off and
+    // retry briefly rather than reporting it as "no results".
+    for (let attempt = 0; ; attempt++) {
+      const res = await retsGet(`${session.searchUrl}?${qs}`, session);
+      if (!res.ok) {
+        throw new Error(`RETS search HTTP error: ${res.status}`);
+      }
+      const text = await res.text();
+      if (getReplyCode(text) !== 20210 || attempt >= 2) {
+        return { xml: text, ok: true };
+      }
+      await sleep(400 * (attempt + 1));
     }
-    return { xml: await res.text(), ok: true };
   };
 
   let { xml } = await doSearch(requestedSelect);
@@ -468,6 +518,7 @@ export async function searchListings(
       `[RETS] Invalid Select for class ${propertyClass} (StandardNames=${standardNames}). ` +
         "Retrying without Select — available columns will be logged below."
     );
+    _selectRejected.add(cacheKey);
     ({ xml } = await doSearch(undefined));
     replyCode = getReplyCode(xml);
   }
@@ -562,6 +613,47 @@ export async function searchListings(
     totalCount,
     hasMore,
     listings: records.map(recordToListing),
+  };
+}
+
+/**
+ * Property classes searched when a visitor looks up a specific address or MLS#
+ * without choosing a type. Lease classes are intentionally left out.
+ */
+const LOOKUP_CLASSES: PropertyClass[] = ["RESI", "LAND", "COMS", "RINC"];
+
+/**
+ * Run the same search across several property classes and merge the results.
+ * Meant for exact lookups (an address or MLS#), which return a handful of
+ * rows — so no cross-class pagination is attempted. Classes are tried in
+ * order and the search stops at the first one with results.
+ */
+export async function searchListingsAcrossClasses(
+  params: SearchParams,
+  classes: PropertyClass[] = LOOKUP_CLASSES
+): Promise<SearchResult> {
+  // Sequential on purpose: GAMLS caps concurrent requests per session and
+  // answers 20210 "too many queries" when several searches overlap.
+  const ok: SearchResult[] = [];
+  let lastError: unknown;
+  for (const c of classes) {
+    try {
+      const r = await searchListings({ ...params, class: c });
+      ok.push(r);
+      // An address or MLS# identifies one property, so stop at the first
+      // class that has it. Saves queries against a rate-limited server.
+      if (r.listings.length > 0) break;
+    } catch (err) {
+      lastError = err;
+      console.warn(`[RETS] Lookup in class ${c} failed`, err);
+    }
+  }
+  if (ok.length === 0 && lastError) throw lastError;
+  const listings = ok.flatMap((r) => r.listings);
+  return {
+    listings,
+    totalCount: ok.reduce((n, r) => n + r.totalCount, 0),
+    hasMore: false,
   };
 }
 

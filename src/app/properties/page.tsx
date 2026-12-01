@@ -1,6 +1,11 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
-import { searchListings, getBatchCoverPhotos } from "@/lib/rets-client";
+import {
+  searchListings,
+  searchListingsAcrossClasses,
+  getBatchCoverPhotos,
+} from "@/lib/rets-client";
+import { parseKeyword } from "@/lib/search-keyword";
 import type { PropertyClass } from "@/lib/rets-types";
 import SearchFilters, { ActiveFilters } from "@/components/properties/SearchFilters";
 import ListingCard from "@/components/properties/ListingCard";
@@ -67,20 +72,30 @@ async function ListingResults({
   page: number;
 }) {
   try {
-    const result = await searchListings({
+    // A specific address or MLS# is a lookup for one property: search every
+    // class (unless a type was chosen) and don't hide under-contract listings
+    // unless the visitor picked a status.
+    const isLookup = q ? parseKeyword(q).lookup : false;
+
+    const params = {
       keyword: q || undefined,
       class: (type as PropertyClass) || "RESI",
       minPrice: minPrice ? parseInt(minPrice) : undefined,
       maxPrice: maxPrice ? parseInt(maxPrice) : undefined,
       minBeds: minBeds ? parseInt(minBeds) : undefined,
       minBaths: minBaths ? parseInt(minBaths) : undefined,
-      status: status || "Active",
+      status: status || (isLookup ? "A,N,U,B" : "Active"),
       // Restrict to West GA / East AL when no keyword is entered.
-      // A keyword (city name or zip) overrides this boundary automatically.
+      // A keyword (city, ZIP, address, MLS#) overrides this boundary automatically.
       counties: q ? undefined : DEFAULT_COUNTIES,
       limit: PAGE_SIZE,
       offset: (page - 1) * PAGE_SIZE + 1,
-    });
+    };
+
+    const result =
+      isLookup && !type
+        ? await searchListingsAcrossClasses(params)
+        : await searchListings(params);
 
     if (!result.listings.length) {
       return (
