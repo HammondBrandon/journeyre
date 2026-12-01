@@ -5,6 +5,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useState } from "react";
 import Button from "@/components/ui/Button";
+import { Honeypot, useSpamGuard } from "./useSpamGuard";
 
 const cmaSchema = z.object({
   name: z.string().min(2, "Please enter your full name"),
@@ -31,6 +32,7 @@ type FormStatus = "idle" | "submitting" | "success" | "error";
 
 export default function CMAForm() {
   const [status, setStatus] = useState<FormStatus>("idle");
+  const guard = useSpamGuard();
 
   const {
     register,
@@ -47,11 +49,12 @@ export default function CMAForm() {
       const res = await fetch("/api/cma", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
+        body: JSON.stringify({ ...data, ...guard.fields() }),
       });
       if (!res.ok) throw new Error("Submission failed");
       setStatus("success");
       reset();
+      guard.restart();
     } catch {
       setStatus("error");
     }
@@ -86,6 +89,7 @@ export default function CMAForm() {
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} noValidate aria-label="CMA request form">
+      <Honeypot inputRef={guard.honeypotRef} />
       {/* Contact info */}
       <fieldset className="mb-8">
         <legend className="font-raleway text-sm font-bold uppercase tracking-[0.15em] text-ink mb-5 pb-3 border-b border-border-light w-full">

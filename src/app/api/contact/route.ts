@@ -1,12 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  checkSpam,
+  escapeHtml,
+  singleLine,
+  type SpamFields,
+} from "@/lib/form-protection";
 
 const contactSchema = z.object({
-  name: z.string().min(2),
-  email: z.string().email(),
-  phone: z.string().optional(),
+  name: z.string().min(2).max(100),
+  email: z.string().email().max(254),
+  phone: z.string().max(30).optional(),
   subject: z.enum(["buying", "selling", "cma", "general", "other"]),
-  message: z.string().min(10),
+  message: z.string().min(10).max(5000),
 });
 
 const subjectLabels: Record<string, string> = {
@@ -18,10 +24,6 @@ const subjectLabels: Record<string, string> = {
 };
 
 export async function POST(request: NextRequest) {
-  // Rate limiting: check for abuse (basic — use Upstash or similar in production)
-  const ip = request.headers.get("x-forwarded-for") ?? "unknown";
-  void ip; // Available for logging/rate-limiting middleware
-
   let body: unknown;
   try {
     body = await request.json();
@@ -41,6 +43,30 @@ export async function POST(request: NextRequest) {
   }
 
   const { name, email, phone, subject, message } = parsed.data;
+
+  const verdict = checkSpam(request, body as SpamFields, [name, message]);
+  if (!verdict.ok) {
+    if (verdict.reason === "origin") {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    if (verdict.reason === "rate-limit") {
+      return NextResponse.json(
+        { error: "Too many requests. Please try again in a few minutes." },
+        { status: 429 },
+      );
+    }
+    // Bot: pretend it worked so it doesn't adapt, and send nothing.
+    console.warn("[Contact Form] Spam blocked:", verdict.detail);
+    return NextResponse.json({ success: true });
+  }
+
+  // Visitor input goes into HTML email — escape it so it can't inject links/markup.
+  const h = {
+    name: escapeHtml(name),
+    email: escapeHtml(email),
+    phone: escapeHtml(phone),
+    message: escapeHtml(message),
+  };
 
   // Resend integration
   // Add RESEND_API_KEY and CONTACT_TO_EMAIL to your .env.local
@@ -89,17 +115,17 @@ Submitted via journeyrealtygroup.net contact form.
     <table style="width: 100%; border-collapse: collapse; margin-bottom: 24px;">
       <tr>
         <td style="padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: #64748b; width: 120px;">Name</td>
-        <td style="padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px; color: #0f2132;">${name}</td>
+        <td style="padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px; color: #0f2132;">${h.name}</td>
       </tr>
       <tr>
         <td style="padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: #64748b;">Email</td>
         <td style="padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px; color: #0f2132;">
-          <a href="mailto:${email}" style="color: #00aec7;">${email}</a>
+          <a href="mailto:${h.email}" style="color: #00aec7;">${h.email}</a>
         </td>
       </tr>
       <tr>
         <td style="padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: #64748b;">Phone</td>
-        <td style="padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px; color: #0f2132;">${phone ?? "Not provided"}</td>
+        <td style="padding: 10px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px; color: #0f2132;">${h.phone || "Not provided"}</td>
       </tr>
       <tr>
         <td style="padding: 10px 0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: #64748b;">Topic</td>
@@ -109,7 +135,7 @@ Submitted via journeyrealtygroup.net contact form.
 
     <div style="background: #f8fafc; padding: 20px 24px; border-left: 3px solid #00aec7; margin-bottom: 24px;">
       <p style="font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: #64748b; margin: 0 0 10px;">Message</p>
-      <p style="font-size: 14px; line-height: 1.6; margin: 0; white-space: pre-wrap;">${message}</p>
+      <p style="font-size: 14px; line-height: 1.6; margin: 0; white-space: pre-wrap;">${h.message}</p>
     </div>
 
     <p style="font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 16px;">
@@ -130,7 +156,7 @@ Submitted via journeyrealtygroup.net contact form.
         from: "Journey Realty Group <no-reply@journeyrealtygroup.net>",
         to: [toEmail],
         reply_to: email,
-        subject: `New Contact Submission: ${subjectLabels[subject]} — ${name}`,
+        subject: `New Contact Submission: ${subjectLabels[subject]} — ${singleLine(name)}`,
         text: emailBody,
         html: emailHtml,
       }),

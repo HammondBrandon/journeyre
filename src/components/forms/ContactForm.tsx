@@ -5,6 +5,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useState } from "react";
 import Button from "@/components/ui/Button";
+import { Honeypot, useSpamGuard } from "./useSpamGuard";
 
 const contactSchema = z.object({
   name: z.string().min(2, "Please enter your full name"),
@@ -19,6 +20,7 @@ type FormStatus = "idle" | "submitting" | "success" | "error";
 
 export default function ContactForm() {
   const [status, setStatus] = useState<FormStatus>("idle");
+  const guard = useSpamGuard();
 
   const {
     register,
@@ -35,11 +37,12 @@ export default function ContactForm() {
       const res = await fetch("/api/contact", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
+        body: JSON.stringify({ ...data, ...guard.fields() }),
       });
       if (!res.ok) throw new Error("Submission failed");
       setStatus("success");
       reset();
+      guard.restart();
     } catch {
       setStatus("error");
     }
@@ -74,6 +77,7 @@ export default function ContactForm() {
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} noValidate aria-label="Contact form">
+      <Honeypot inputRef={guard.honeypotRef} />
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mb-5">
         <div>
           <label htmlFor="contact-name" className={labelClass}>

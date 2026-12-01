@@ -1,23 +1,29 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  checkSpam,
+  escapeHtml,
+  singleLine,
+  type SpamFields,
+} from "@/lib/form-protection";
 
 const cmaSchema = z.object({
-  name: z.string().min(2),
-  email: z.string().email(),
-  phone: z.string().min(10),
-  address: z.string().min(5),
-  city: z.string().min(2),
-  state: z.string().optional(),
-  zip: z.string().min(5),
+  name: z.string().min(2).max(100),
+  email: z.string().email().max(254),
+  phone: z.string().min(10).max(30),
+  address: z.string().min(5).max(200),
+  city: z.string().min(2).max(100),
+  state: z.string().max(50).optional(),
+  zip: z.string().min(5).max(10),
   propertyType: z.enum(["single-family", "condo-townhome", "land", "multi-family", "other"]),
-  bedrooms: z.string().optional(),
-  bathrooms: z.string().optional(),
-  squareFootage: z.string().optional(),
-  yearBuilt: z.string().optional(),
+  bedrooms: z.string().max(20).optional(),
+  bathrooms: z.string().max(20).optional(),
+  squareFootage: z.string().max(20).optional(),
+  yearBuilt: z.string().max(10).optional(),
   condition: z.enum(["excellent", "good", "fair", "needs-work"]).optional(),
-  improvements: z.string().optional(),
+  improvements: z.string().max(2000).optional(),
   timeline: z.enum(["asap", "1-3-months", "3-6-months", "6-plus-months", "just-curious"]),
-  additionalNotes: z.string().optional(),
+  additionalNotes: z.string().max(3000).optional(),
 });
 
 const timelineLabels: Record<string, string> = {
@@ -60,6 +66,27 @@ export async function POST(request: NextRequest) {
   }
 
   const data = parsed.data;
+
+  const verdict = checkSpam(request, body as SpamFields, [data.name, data.improvements, data.additionalNotes]);
+  if (!verdict.ok) {
+    if (verdict.reason === "origin") {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    if (verdict.reason === "rate-limit") {
+      return NextResponse.json(
+        { error: "Too many requests. Please try again in a few minutes." },
+        { status: 429 },
+      );
+    }
+    // Bot: pretend it worked so it doesn't adapt, and send nothing.
+    console.warn("[CMA Form] Spam blocked:", verdict.detail);
+    return NextResponse.json({ success: true });
+  }
+
+  // Visitor input goes into HTML email — escape it so it can't inject links/markup.
+  const h = Object.fromEntries(
+    Object.entries(data).map(([k, v]) => [k, typeof v === "string" ? escapeHtml(v) : ""]),
+  ) as Record<keyof typeof data, string>;
   const resendApiKey = process.env.RESEND_API_KEY;
   const toEmail = process.env.CONTACT_TO_EMAIL ?? "info@journeyrealtygroup.net";
 
@@ -81,25 +108,25 @@ export async function POST(request: NextRequest) {
   <div style="padding: 0 32px 32px;">
     <h2 style="font-family: Arial, sans-serif; font-size: 14px; font-weight: 700; color: #0f2132; margin: 0 0 16px; padding-bottom: 8px; border-bottom: 2px solid #00aec7;">Contact Information</h2>
     <table style="width: 100%; border-collapse: collapse; margin-bottom: 24px;">
-      <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b; width: 140px;">Name</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px; color: #0f2132;">${data.name}</td></tr>
-      <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Email</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;"><a href="mailto:${data.email}" style="color: #00aec7;">${data.email}</a></td></tr>
-      <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Phone</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${data.phone}</td></tr>
+      <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b; width: 140px;">Name</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px; color: #0f2132;">${h.name}</td></tr>
+      <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Email</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;"><a href="mailto:${h.email}" style="color: #00aec7;">${h.email}</a></td></tr>
+      <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Phone</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${h.phone}</td></tr>
       <tr><td style="padding: 8px 0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Timeline</td><td style="padding: 8px 0; font-size: 14px;">${timelineLabels[data.timeline]}</td></tr>
     </table>
 
     <h2 style="font-family: Arial, sans-serif; font-size: 14px; font-weight: 700; color: #0f2132; margin: 0 0 16px; padding-bottom: 8px; border-bottom: 2px solid #00aec7;">Property Information</h2>
     <table style="width: 100%; border-collapse: collapse; margin-bottom: 24px;">
-      <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b; width: 140px;">Address</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${data.address}, ${data.city}, ${data.state} ${data.zip}</td></tr>
+      <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b; width: 140px;">Address</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${h.address}, ${h.city}, ${h.state} ${h.zip}</td></tr>
       <tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Type</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${propertyTypeLabels[data.propertyType]}</td></tr>
-      ${data.bedrooms ? `<tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Bedrooms</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${data.bedrooms}</td></tr>` : ""}
-      ${data.bathrooms ? `<tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Bathrooms</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${data.bathrooms}</td></tr>` : ""}
-      ${data.squareFootage ? `<tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Sq. Footage</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${data.squareFootage}</td></tr>` : ""}
-      ${data.yearBuilt ? `<tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Year Built</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${data.yearBuilt}</td></tr>` : ""}
+      ${data.bedrooms ? `<tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Bedrooms</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${h.bedrooms}</td></tr>` : ""}
+      ${data.bathrooms ? `<tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Bathrooms</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${h.bathrooms}</td></tr>` : ""}
+      ${data.squareFootage ? `<tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Sq. Footage</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${h.squareFootage}</td></tr>` : ""}
+      ${data.yearBuilt ? `<tr><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Year Built</td><td style="padding: 8px 0; border-bottom: 1px solid #e2e8f0; font-size: 14px;">${h.yearBuilt}</td></tr>` : ""}
       ${data.condition ? `<tr><td style="padding: 8px 0; font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b;">Condition</td><td style="padding: 8px 0; font-size: 14px;">${conditionLabels[data.condition]}</td></tr>` : ""}
     </table>
 
-    ${data.improvements ? `<div style="background: #f8fafc; padding: 16px 20px; border-left: 3px solid #00aec7; margin-bottom: 16px;"><p style="font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b; margin: 0 0 8px;">Recent Improvements</p><p style="font-size: 14px; line-height: 1.6; margin: 0;">${data.improvements}</p></div>` : ""}
-    ${data.additionalNotes ? `<div style="background: #f8fafc; padding: 16px 20px; border-left: 3px solid #00aec7; margin-bottom: 24px;"><p style="font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b; margin: 0 0 8px;">Additional Notes</p><p style="font-size: 14px; line-height: 1.6; margin: 0;">${data.additionalNotes}</p></div>` : ""}
+    ${data.improvements ? `<div style="background: #f8fafc; padding: 16px 20px; border-left: 3px solid #00aec7; margin-bottom: 16px;"><p style="font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b; margin: 0 0 8px;">Recent Improvements</p><p style="font-size: 14px; line-height: 1.6; margin: 0;">${h.improvements}</p></div>` : ""}
+    ${data.additionalNotes ? `<div style="background: #f8fafc; padding: 16px 20px; border-left: 3px solid #00aec7; margin-bottom: 24px;"><p style="font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #64748b; margin: 0 0 8px;">Additional Notes</p><p style="font-size: 14px; line-height: 1.6; margin: 0;">${h.additionalNotes}</p></div>` : ""}
 
     <p style="font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 16px;">
       Submitted via journeyrealtygroup.net CMA request form.
@@ -119,7 +146,7 @@ export async function POST(request: NextRequest) {
         from: "Journey Realty Group <no-reply@journeyrealtygroup.net>",
         to: [toEmail],
         reply_to: data.email,
-        subject: `CMA Request: ${data.address}, ${data.city} — ${data.name}`,
+        subject: `CMA Request: ${singleLine(data.address)}, ${singleLine(data.city)} — ${singleLine(data.name)}`,
         html: emailHtml,
       }),
     });
